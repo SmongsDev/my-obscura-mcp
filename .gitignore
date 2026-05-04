@@ -1,0 +1,31 @@
+# Build output
+/target/
+
+# Cargo lock for libraries (keep for binaries/workspace)
+# Cargo.lock  ← keep for reproducible builds
+
+# IDE / editor
+.idea/
+.vscode/
+*.iml
+*.swp
+*.swo
+.DS_Store
+
+# Environment / secrets
+.env
+.env.*
+*.pem
+*.key
+
+# OS
+Thumbs.db
+desktop.ini
+
+# Rust
+**/*.rs.bk
+
+# Distribution artifacts
+dist/
+*.tar.gz
+*.zip
