@@ -1,0 +1,18 @@
+[package]
+name = "obscura-mcp-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "obscura_mcp_server"
+
+[dependencies]
+obscura-browser = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+rmcp = { version = "1", features = ["server", "macros", "transport-io"] }
+schemars = "1"

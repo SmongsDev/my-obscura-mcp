@@ -18,6 +18,7 @@ stealth = ["obscura-browser/stealth", "obscura-net/stealth"]
 [dependencies]
 obscura-browser = { workspace = true }
 obscura-cdp = { workspace = true }
+obscura-mcp-server = { path = "../obscura-mcp-server" }
 obscura-dom = { workspace = true }
 obscura-net = { workspace = true }
 obscura-js = { workspace = true }

@@ -95,6 +95,8 @@ enum Command {
         timeout: u64,
     },
 
+    /// Start an MCP server over stdio (for Claude Desktop, Cursor, Windsurf)
+    Mcp,
 }
 
 
@@ -162,6 +164,9 @@ async fn main() -> anyhow::Result<()> {
         }
         Some(Command::Scrape { urls, eval, concurrency, format, timeout }) => {
             run_parallel_scrape(urls, eval, concurrency.get(), &format, timeout).await?;
+        }
+        Some(Command::Mcp) => {
+            obscura_mcp_server::run_mcp_server().await?;
         }
         None => {
             print_banner(args.port);
