@@ -1,180 +1,86 @@
-<p align="center">
-  <img src="https://raw.githubusercontent.com/h4ckf0r0day/obscura/main/assets/icon.png" alt="Obscura" width="80" />
-</p>
-
-<h2 align="center">Obscura-MCP [Rust]</h2>
+<h2 align="center">my-obscura-mcp</h2>
 
 <p align="center">
-  <strong>CDP extensions for AI agent automation — built on top of <a href="https://github.com/h4ckf0r0day/obscura">h4ckf0r0day/obscura</a></strong>
+  <strong>Rust 헤드리스 브라우저 엔진 <a href="https://github.com/SmongsDev/Obscura-MCP-Rust">Obscura</a>를 활용한 개인 MCP 서버 — Claude Desktop 연동용</strong>
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/rust-1.75%2B-orange" alt="Rust 1.75+" />
-  <img src="https://img.shields.io/badge/CDP-extended-blue" alt="CDP Extended" />
+  <img src="https://img.shields.io/badge/MCP-stdio-blue" alt="MCP stdio" />
   <img src="https://img.shields.io/badge/version-0.2.0-green" alt="v0.2.0" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-lightgrey" alt="Apache-2.0" />
 </p>
 
 ---
 
-## What This Is
+## 개요
 
-[Obscura](https://github.com/h4ckf0r0day/obscura) is a lightweight headless browser written in Rust — V8-powered, CDP-compatible, and built for automation at scale. I analyzed its internals, identified gaps in CDP coverage, and implemented missing features that matter for real-world AI agent workflows.
-
-This fork extends Obscura from v0.1.0 to **v0.2.0** with five new CDP domains/features.
-
----
-
-## What I Added
-
-### 1. `Console` domain — full console capture pipeline
-
-Obscura had no way for a CDP client to receive `console.log` output from page JavaScript. I implemented the complete capture pipeline:
-
-- A JS preload hook (`CONSOLE_PRELOAD`) that wraps `console.log/warn/error/info/debug` and buffers messages into `globalThis.__cdp_console_msgs__`
-- `Console.enable` evaluates the preload in the V8 runtime and marks the session as console-enabled
-- `drain_console_events` is called after every `Runtime.evaluate` to flush buffered messages as `Runtime.consoleAPICalled` CDP events
-- The drain pattern avoids any borrow checker issues by separating the `&mut Page` borrow from the `&mut CdpContext` borrow
-
-```typescript
-// Playwright / Puppeteer
-page.on('console', msg => console.log('[page]', msg.text()));
-await page.evaluate(() => console.log('hello from V8'));
-// → [page] hello from V8
-```
-
-### 2. `Emulation` domain — device & environment spoofing
-
-Playwright's `page.emulate()` calls `Emulation.*` methods. Without this domain, emulation silently fails. I added:
-
-- `setDeviceMetricsOverride` — patches `window.innerWidth/Height`, `screen.width/Height`, `devicePixelRatio` via `Object.defineProperty`
-- `setGeolocationOverride` — installs a mock `navigator.geolocation` with `getCurrentPosition` returning the specified lat/lon/accuracy
-- `setUserAgentOverride` — overrides `navigator.userAgent` and syncs the HTTP `User-Agent` header
-- No-op stubs for `setTimezoneOverride`, `setLocaleOverride`, `setTouchEmulationEnabled`, etc. (prevents CDP dispatch errors)
-
-```typescript
-await page.setViewportSize({ width: 375, height: 812 });  // → setDeviceMetricsOverride
-await context.setGeolocation({ latitude: 37.5665, longitude: 126.9780 });
-```
-
-### 3. `DOM` mutations — write-back to the live DOM tree
-
-The original DOM domain was read-only. I wired three mutation methods into the actual `DomTree`:
-
-- `DOM.setAttributeValue` — calls `dom.with_node_mut(NodeId::new(node_id), |node| node.set_attribute(...))`  
-  `with_node_mut` uses `RefCell` interior mutability so it takes `&self` on `DomTree`, not `&mut self`
-- `DOM.removeNode` — calls `dom.remove(NodeId::new(node_id))`
-- `DOM.setOuterHTML` — evaluates JS to look up the cached node reference and replace its `outerHTML`
-
-### 4. `Network.getResponseBody` — HTML body retrieval
-
-`Network.getResponseBody` is called by Playwright after navigation to inspect the raw response. I implemented it by evaluating `document.documentElement.outerHTML` in V8 and returning it with `"base64Encoded": false`. Simple, but previously missing.
-
-### 5. `LP` domain extensions — structured AI extraction layer
-
-The `LP` (Language Processing) domain is Obscura's custom AI-oriented extraction surface. The original only had `getMarkdown`. I added six more extraction methods, each backed by a self-contained JS snippet evaluated in V8:
-
-| Method | Returns |
-|--------|---------|
-| `LP.getMetadata` | title, description, OG tags, Twitter Card, canonical, charset, all meta |
-| `LP.getLinks` | all `<a href>` with absolute URL resolution, link text, rel, target |
-| `LP.getStructuredData` | JSON-LD scripts, `og:` meta, `twitter:` meta, `[itemscope]` microdata |
-| `LP.getForms` | form fields, labels, select options, required/disabled flags |
-| `LP.getTableData` | tables as JSON arrays keyed by header row |
-| `LP.getReadableContent` | strips nav/footer/ads, finds main content, returns text + word count |
-
-These are designed for LLM tool-use pipelines where you need clean structured data without writing JS in your agent code.
+[Obscura](https://github.com/SmongsDev/Obscura-MCP-Rust) Rust 헤드리스 브라우저 엔진을 MCP 서버로 래핑한 개인 프로젝트.  
+Claude Desktop에서 웹 페이지 탐색·추출·인터랙션을 직접 수행할 수 있습니다.
 
 ---
 
-## Architecture
+## 제공 도구
 
-```
-crates/
-├── obscura-cdp/src/domains/
-│   ├── console.rs        ← NEW  (Console domain + drain pipeline)
-│   ├── emulation.rs      ← NEW  (Emulation domain)
-│   ├── dom.rs            ← MODIFIED  (setAttributeValue, removeNode, setOuterHTML)
-│   ├── network.rs        ← MODIFIED  (getResponseBody)
-│   ├── lp.rs             ← MODIFIED  (+6 extraction methods)
-│   ├── runtime.rs        ← MODIFIED  (console drain after evaluate)
-│   └── dispatch.rs       ← MODIFIED  (console_enabled flag, new domain routing)
-└── obscura-browser/      ← unchanged
-omc-scraper/              ← standalone parallel scraper (tokio + reqwest + scraper)
-```
+| 도구 | 설명 |
+|------|------|
+| `browser_navigate` | URL 탐색. 다른 도구 사용 전 반드시 먼저 호출 |
+| `browser_evaluate` | 현재 페이지에서 JS 표현식 평가 |
+| `browser_get_page_status` | 현재 URL / 제목 / 라이프사이클 상태 |
+| `browser_get_html` | 페이지 원본 HTML |
+| `browser_get_markdown` | 페이지 → Markdown 변환 |
+| `browser_get_readable_content` | 광고·네비게이션 제거 후 본문 텍스트 + 단어 수 |
+| `browser_get_metadata` | 제목, 설명, OG 태그, Twitter Card, 카노니컬 URL 등 |
+| `browser_get_links` | 페이지 내 전체 링크 (절대 URL 변환 포함) |
+| `browser_get_forms` | 폼 필드 구조 (입력 타입, 레이블, 셀렉트 옵션 등) |
+| `browser_get_table_data` | 표 → 헤더 키 기반 구조화 JSON |
+| `browser_get_structured_data` | JSON-LD / OpenGraph / microdata 추출 |
+| `browser_get_element_text` | CSS 셀렉터로 요소 텍스트 추출 |
+| `browser_get_element_attribute` | CSS 셀렉터로 속성값 읽기 (href, src, data-* 등) |
+| `browser_click` | CSS 셀렉터로 요소 클릭 |
+| `browser_type_text` | 입력 필드에 텍스트 입력 (input/change 이벤트 발생) |
+| `browser_select` | `<select>` 드롭다운 옵션 선택 (값 또는 텍스트로 매칭) |
 
 ---
 
-## Build
+## 빌드
+
+Rust 1.75+ 필요. 첫 빌드 시 V8을 소스에서 컴파일 (~5분, 이후 캐시됨).
 
 ```bash
-git clone https://github.com/SmongsDev/Obscura-MCP-Rust.git
-cd Obscura-MCP-Rust
 cargo build --release
 ```
 
-Requires Rust 1.75+. First build compiles V8 from source (~5 min, cached after).
+---
 
-Start the CDP server:
+## Claude Desktop 연동
 
-```bash
-./target/release/obscura serve --port 9222
+`claude_desktop_config.json`에 추가:
+
+```json
+{
+  "mcpServers": {
+    "obscura": {
+      "command": "/path/to/obscura",
+      "args": ["mcp"]
+    }
+  }
+}
 ```
 
----
-
-## Usage with Playwright
-
-```typescript
-import { chromium } from 'playwright-core';
-
-const browser = await chromium.connectOverCDP({ endpointURL: 'ws://127.0.0.1:9222' });
-const ctx = await browser.newContext();
-const page = await ctx.newPage();
-
-// Console capture (new in v0.2.0)
-page.on('console', msg => console.log('[page]', msg.text()));
-
-await page.goto('https://example.com');
-
-// Structured extraction via LP domain
-const { metadata } = await page.evaluate(() =>
-  (window as any).__obscura_lp('getMetadata')
-);
-
-// Mobile emulation (new in v0.2.0)
-await page.setViewportSize({ width: 390, height: 844 });
-
-await browser.close();
-```
+`/path/to/obscura`를 빌드된 바이너리 경로로 교체하세요.
 
 ---
 
-## Parallel Scraper
+## 스택
 
-`omc-scraper/` is a standalone Rust tool that scrapes 15 URLs concurrently (bounded at 5):
-
-```bash
-cd omc-scraper
-cargo run --release
-```
-
-Uses `futures::stream::iter(urls).map(...).buffered(5).collect().await` for backpressure-safe concurrency. Outputs a JSON array of `{ url, status, title, links, elapsed_ms, error }` per page.
+- Rust 1.75+ · Tokio `current_thread`
+- Deno Core / V8 (JS 실행)
+- html5ever (HTML5 파싱)
+- rmcp (MCP 프레임워크)
 
 ---
 
-## Why This Approach
+## 라이선스
 
-Obscura's architecture made these extensions natural to add:
-
-- **CDP dispatch is a simple match tree** in `dispatch.rs` — adding a new domain is just adding a routing arm and a handler module
-- **V8 evaluation is synchronous from Rust's perspective** — JS snippets that return `JSON.stringify(...)` can be deserialized directly with `serde_json::from_str`, no async FFI needed
-- **DomTree uses `RefCell` interior mutability** — mutation methods take `&self` not `&mut self`, so they compose cleanly with immutable closures
-
-The main borrow checker challenge was in `Runtime.evaluate`: after calling `page.evaluate_for_cdp()` (which takes `&mut Page`), calling `drain_console_events` needs `&mut CdpContext` again. Solved by scoping the page borrow inside a block so it drops before the drain call.
-
----
-
-## License
-
-Apache 2.0 — original Obscura by [h4ckf0r0day](https://github.com/h4ckf0r0day/obscura). Extensions in this fork are original work.
+Apache 2.0
