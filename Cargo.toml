@@ -11,10 +11,10 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.1"
 edition = "2021"
 license = "Apache-2.0"
-repository = "https://github.com/h4ckf0r0day/obscura"
+repository = "https://github.com/SmongsDev/my-obscura-mcp"
 
 [workspace.dependencies]
 obscura-dom = { path = "crates/obscura-dom" }

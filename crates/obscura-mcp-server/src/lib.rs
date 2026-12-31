@@ -95,7 +95,7 @@ const METADATA_JS: &str = r#"
         description: getMeta('description'),
         canonical: getLink('canonical'),
         url: window.location.href,
-        lang: document.documentElement.lang || null,
+        lang: document.documentElement.getAttribute('lang'),
         charset: document.characterSet || null,
         viewport: getMeta('viewport'),
         robots: getMeta('robots'),
@@ -133,22 +133,45 @@ const LINKS_JS: &str = r#"
 })()
 "#;
 
+// Walks the live DOM read-only, so extraction never changes the page.
 const READABLE_JS: &str = r#"
 (function() {
-    var noiseSelectors = ['script','style','noscript','nav','footer','header','aside',
-        '[role="navigation"]','[role="banner"]','[role="contentinfo"]',
-        '.nav','.menu','.sidebar','.advertisement','.ad','.cookie','.popup'];
-    var clone = document.body ? document.body.cloneNode(true) : document.documentElement.cloneNode(true);
-    noiseSelectors.forEach(function(sel) {
-        try { clone.querySelectorAll(sel).forEach(function(el) { el.remove(); }); } catch(e) {}
-    });
-    var main = clone.querySelector('article') ||
-               clone.querySelector('[role="main"]') ||
-               clone.querySelector('main') ||
-               clone.querySelector('.content') ||
-               clone.querySelector('#content') ||
-               clone;
-    var text = (main.textContent || '').trim().replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n');
+    var noiseTags = ['script','style','noscript','nav','footer','header','aside'];
+    var noiseRoles = ['navigation','banner','contentinfo'];
+    var noiseClasses = ['nav','menu','sidebar','advertisement','ad','cookie','popup'];
+    var blockTags = ['address','article','blockquote','br','dd','div','dl','dt','fieldset','figure',
+        'form','h1','h2','h3','h4','h5','h6','hr','li','main','ol','p','pre','section','table','tr','ul'];
+    function isNoise(el) {
+        if (noiseTags.indexOf(el.tagName.toLowerCase()) !== -1) return true;
+        if (noiseRoles.indexOf(el.getAttribute('role')) !== -1) return true;
+        return (el.getAttribute('class') || '').split(/\s+/).some(function(c) {
+            return noiseClasses.indexOf(c) !== -1;
+        });
+    }
+    function insideNoise(el) {
+        for (var n = el; n && n.nodeType === 1 && n !== document.body; n = n.parentNode) {
+            if (isNoise(n)) return true;
+        }
+        return false;
+    }
+    function textOf(node) {
+        if (node.nodeType === 3) return (node.textContent || '').replace(/\s+/g, ' ');
+        if (node.nodeType !== 1 || (node !== root && isNoise(node))) return '';
+        var out = '';
+        var children = node.childNodes || [];
+        for (var i = 0; i < children.length; i++) out += textOf(children[i]);
+        var tag = node.tagName.toLowerCase();
+        if (tag === 'td' || tag === 'th') return out + ' ';
+        return blockTags.indexOf(tag) !== -1 ? '\n' + out + '\n' : out;
+    }
+    var root = document.body || document.documentElement;
+    var candidates = ['article','[role="main"]','main','.content','#content'];
+    for (var i = 0; i < candidates.length; i++) {
+        var found = document.querySelector(candidates[i]);
+        if (found && !insideNoise(found)) { root = found; break; }
+    }
+    var text = textOf(root).replace(/ *\n */g, '\n').replace(/ {2,}/g, ' ')
+        .replace(/\n{3,}/g, '\n\n').trim();
     var wordCount = text.split(/\s+/).filter(Boolean).length;
     return JSON.stringify({ text: text, wordCount: wordCount, title: document.title || '', url: window.location.href });
 })()
@@ -163,7 +186,7 @@ const FORMS_JS: &str = r#"
             var tag = el.tagName.toLowerCase();
             var field = {
                 tag: tag,
-                type: el.getAttribute('type') || (tag === 'textarea' ? 'textarea' : tag === 'select' ? 'select' : 'text'),
+                type: el.getAttribute('type') || (tag === 'input' ? 'text' : tag === 'button' ? 'submit' : tag),
                 name: el.getAttribute('name') || null,
                 id: el.getAttribute('id') || null,
                 placeholder: el.getAttribute('placeholder') || null,
@@ -178,7 +201,7 @@ const FORMS_JS: &str = r#"
             }
             if (tag === 'select') {
                 field.options = Array.from(el.options || []).map(function(o) {
-                    return { value: o.value, text: o.text, selected: o.selected };
+                    return { value: o.value, text: (o.textContent || '').trim(), selected: o.selected };
                 });
             }
             fields.push(field);
@@ -259,7 +282,7 @@ async fn browser_loop(mut rx: mpsc::Receiver<BrowserCmd>) {
                     serde_json::Value::Null => "null".to_string(),
                     other => serde_json::to_string_pretty(&other).unwrap_or_default(),
                 };
-                let _ = reply.send(text);
+                let _ = reply.send(text + &follow_navigation(&mut page).await);
             }
             BrowserCmd::GetMarkdown { reply } => {
                 let val = page.evaluate(MARKDOWN_JS);
@@ -288,39 +311,75 @@ async fn browser_loop(mut rx: mpsc::Receiver<BrowserCmd>) {
                 let _ = reply.send(val.as_str().unwrap_or("").to_string());
             }
             BrowserCmd::Click { selector, reply } => {
-                let escaped = selector.replace('\\', "\\\\").replace('\'', "\\'");
-                let js = format!(
-                    "(function() {{ \
-                        var el = document.querySelector('{sel}'); \
-                        if (!el) return 'Error: element not found for selector: {sel}'; \
-                        el.click(); \
-                        return 'Clicked: ' + el.tagName.toLowerCase() + (el.id ? '#'+el.id : ''); \
-                    }})()",
-                    sel = escaped
-                );
-                let val = page.evaluate(&js);
-                let _ = reply.send(val.as_str().unwrap_or("done").to_string());
+                let val = page.evaluate(&click_js(&selector));
+                let _ = reply.send(action_result(val) + &follow_navigation(&mut page).await);
             }
             BrowserCmd::TypeText { selector, text, reply } => {
-                let escaped_sel = selector.replace('\\', "\\\\").replace('\'', "\\'");
-                let escaped_text = text.replace('\\', "\\\\").replace('\'', "\\'");
-                let js = format!(
-                    "(function() {{ \
-                        var el = document.querySelector('{sel}'); \
-                        if (!el) return 'Error: element not found for selector: {sel}'; \
-                        el.focus(); \
-                        el.value = '{text}'; \
-                        el.dispatchEvent(new Event('input', {{bubbles: true}})); \
-                        el.dispatchEvent(new Event('change', {{bubbles: true}})); \
-                        return 'Typed into: ' + el.tagName.toLowerCase() + (el.name ? '[name='+el.name+']' : ''); \
-                    }})()",
-                    sel = escaped_sel,
-                    text = escaped_text
-                );
-                let val = page.evaluate(&js);
-                let _ = reply.send(val.as_str().unwrap_or("done").to_string());
+                let val = page.evaluate(&type_text_js(&selector, &text));
+                let _ = reply.send(action_result(val) + &follow_navigation(&mut page).await);
             }
         }
+    }
+}
+
+/// Loads the page that a script or click asked for, if any, and describes the outcome.
+/// A request left pending would otherwise hijack the next browser_navigate call.
+async fn follow_navigation(page: &mut Page) -> String {
+    let Some((target, method, body)) = page.take_pending_navigation() else {
+        return String::new();
+    };
+    let url = page
+        .url
+        .as_ref()
+        .and_then(|base| base.join(&target).ok())
+        .map(String::from)
+        .unwrap_or(target);
+    match page.navigate_with_wait_post(&url, WaitUntil::Load, &method, &body).await {
+        Ok(()) => format!("\nNavigated to {}. Title: {}", page.url_string(), page.title),
+        Err(e) => format!("\nNavigation failed: {}", e),
+    }
+}
+
+/// Encodes a string as a JavaScript string literal, including quotes and line breaks.
+fn js_string(s: &str) -> String {
+    serde_json::Value::from(s).to_string()
+}
+
+fn click_js(selector: &str) -> String {
+    format!(
+        "(function() {{ \
+            var sel = {sel}; \
+            var el = document.querySelector(sel); \
+            if (!el) return 'Error: element not found for selector: ' + sel; \
+            el.click(); \
+            return 'Clicked: ' + el.tagName.toLowerCase() + (el.id ? '#'+el.id : ''); \
+        }})()",
+        sel = js_string(selector)
+    )
+}
+
+fn type_text_js(selector: &str, text: &str) -> String {
+    format!(
+        "(function() {{ \
+            var sel = {sel}; \
+            var el = document.querySelector(sel); \
+            if (!el) return 'Error: element not found for selector: ' + sel; \
+            el.focus(); \
+            el.value = {text}; \
+            el.dispatchEvent(new Event('input', {{bubbles: true}})); \
+            el.dispatchEvent(new Event('change', {{bubbles: true}})); \
+            return 'Typed into: ' + el.tagName.toLowerCase() + (el.name ? '[name='+el.name+']' : ''); \
+        }})()",
+        sel = js_string(selector),
+        text = js_string(text)
+    )
+}
+
+/// The action scripts always return a string, so anything else means the script did not run.
+fn action_result(val: serde_json::Value) -> String {
+    match val {
+        serde_json::Value::String(s) => s,
+        _ => "Error: action failed. Call browser_navigate to load a page first.".to_string(),
     }
 }
 
@@ -342,27 +401,27 @@ pub fn spawn_browser_thread() -> mpsc::Sender<BrowserCmd> {
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct NavigateParams {
-    #[schemars(description = "URL to navigate to (e.g. https://example.com)")]
+    #[schemars(description = "Absolute URL including the scheme, e.g. https://example.com/docs. Supported schemes: http, https, file. localhost and private IP addresses are rejected.")]
     url: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct EvaluateParams {
-    #[schemars(description = "JavaScript expression to evaluate on the current page")]
+    #[schemars(description = "JavaScript expression, e.g. document.title. For several statements, use an explicit return: var x = 1; return x + 1;")]
     expression: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct ClickParams {
-    #[schemars(description = "CSS selector for the element to click (e.g. button#submit)")]
+    #[schemars(description = "CSS selector of the element to click, e.g. button#submit. If several elements match, the first one is clicked.")]
     selector: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct TypeTextParams {
-    #[schemars(description = "CSS selector for the input/textarea element")]
+    #[schemars(description = "CSS selector of the input or textarea, e.g. input[name=q]. If several elements match, the first one is used.")]
     selector: String,
-    #[schemars(description = "Text to type into the element")]
+    #[schemars(description = "Text that replaces the current value of the field. Pass an empty string to clear it.")]
     text: String,
 }
 
@@ -382,7 +441,10 @@ impl ObscuraMcpServer {
 #[tool_router]
 impl ObscuraMcpServer {
     /// Navigate to a URL. Must be called before any extraction tools.
-    #[tool(description = "Navigate the browser to a URL. Returns the page title on success. Call this before any extraction tools.")]
+    #[tool(
+        description = "Load a URL in the headless browser, run its scripts, and make it the current page for every other tool. Call this first: the other tools return empty results or errors until a page is loaded. Replaces the current page, discarding its state such as typed form values. Returns the page title, or a message starting with 'Navigation failed:' for an invalid or unreachable URL. HTTP error pages such as 404 still count as loaded.",
+        annotations(title = "Navigate to URL", read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = true)
+    )]
     async fn browser_navigate(
         &self,
         Parameters(NavigateParams { url }): Parameters<NavigateParams>,
@@ -398,7 +460,10 @@ impl ObscuraMcpServer {
     }
 
     /// Evaluate a JavaScript expression and return the result.
-    #[tool(description = "Evaluate a JavaScript expression on the current page and return the result as a string.")]
+    #[tool(
+        description = "Run a JavaScript expression in the current page and return its value as text (objects as JSON). Use it only when no dedicated tool fits, for example to read one element's text or scroll. The code can change the page and send network requests. Returns 'null' both for a null value and when the expression throws or has a syntax error. Promises are not awaited. If the code starts a page load, the new page is opened and a 'Navigated to' line is appended.",
+        annotations(title = "Evaluate JavaScript", read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = true)
+    )]
     async fn browser_evaluate(
         &self,
         Parameters(EvaluateParams { expression }): Parameters<EvaluateParams>,
@@ -411,7 +476,10 @@ impl ObscuraMcpServer {
     }
 
     /// Convert the current page DOM to Markdown.
-    #[tool(description = "Get the current page content as Markdown. Best for reading and summarizing page text. Converts headings, links, lists, and tables.")]
+    #[tool(
+        description = "Return the whole current page as Markdown, keeping headings, links, lists, and table rows. Use it to read a page when structure or links matter. It includes navigation and footers; use browser_get_readable_content for just the main text, or browser_get_html for exact markup. Long pages are not truncated. Returns an empty string if no page is loaded.",
+        annotations(title = "Get Page as Markdown", read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
+    )]
     async fn browser_get_markdown(&self) -> String {
         let (tx, rx) = oneshot::channel();
         if self.tx.send(BrowserCmd::GetMarkdown { reply: tx }).await.is_err() {
@@ -421,7 +489,10 @@ impl ObscuraMcpServer {
     }
 
     /// Extract page metadata (title, OG tags, Twitter Card, canonical URL).
-    #[tool(description = "Get page metadata as JSON: title, description, OpenGraph tags, Twitter Card, canonical URL, charset, viewport, and all meta tags.")]
+    #[tool(
+        description = "Return metadata of the current page as JSON: title, description, canonical URL, language, charset, robots, OpenGraph and Twitter Card fields, plus every named meta tag under allMeta. Use it to identify or preview a page without reading its body. Missing fields are null. Returns '{}' if no page is loaded.",
+        annotations(title = "Get Page Metadata", read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
+    )]
     async fn browser_get_metadata(&self) -> String {
         let (tx, rx) = oneshot::channel();
         if self.tx.send(BrowserCmd::GetMetadata { reply: tx }).await.is_err() {
@@ -431,7 +502,10 @@ impl ObscuraMcpServer {
     }
 
     /// Extract all hyperlinks from the current page.
-    #[tool(description = "Get all hyperlinks on the current page as a JSON array with href (absolute URL), text, rel, and target fields.")]
+    #[tool(
+        description = "Return every link on the current page as a JSON array of {href, text, rel, target}. Use it to find the next URL to pass to browser_navigate. On http and https pages relative links are resolved to absolute URLs. Link text is cut at 200 characters, and duplicates are kept. Returns '[]' if there are no links or no page is loaded.",
+        annotations(title = "Get Page Links", read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
+    )]
     async fn browser_get_links(&self) -> String {
         let (tx, rx) = oneshot::channel();
         if self.tx.send(BrowserCmd::GetLinks { reply: tx }).await.is_err() {
@@ -441,7 +515,10 @@ impl ObscuraMcpServer {
     }
 
     /// Extract the main readable text from the page, stripping navigation and ads.
-    #[tool(description = "Get the main readable content of the page as JSON with text, wordCount, title, and url fields. Strips navigation, footers, ads, and other noise.")]
+    #[tool(
+        description = "Return the main text of the current page as JSON {text, wordCount, title, url}, skipping navigation, headers, footers, sidebars, and ads. Use it to summarize or answer questions about an article. Links and formatting are dropped; use browser_get_markdown to keep them or when the text comes back too short. Returns '{}' if no page is loaded.",
+        annotations(title = "Get Readable Content", read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
+    )]
     async fn browser_get_readable_content(&self) -> String {
         let (tx, rx) = oneshot::channel();
         if self.tx.send(BrowserCmd::GetReadableContent { reply: tx }).await.is_err() {
@@ -451,7 +528,10 @@ impl ObscuraMcpServer {
     }
 
     /// Extract all forms and their fields from the page.
-    #[tool(description = "Get all forms on the page as a JSON array. Each form includes its fields with type, name, id, placeholder, required, disabled, label, and options (for selects).")]
+    #[tool(
+        description = "Return the forms on the current page as a JSON array with each form's action, method, and fields (type, name, id, label, current value, required, disabled, select options). Call it before browser_type_text to find field names and ids for selectors. Password values are returned as null. Inputs outside a form element are not listed. Returns '[]' if there are no forms or no page is loaded.",
+        annotations(title = "Get Page Forms", read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
+    )]
     async fn browser_get_forms(&self) -> String {
         let (tx, rx) = oneshot::channel();
         if self.tx.send(BrowserCmd::GetForms { reply: tx }).await.is_err() {
@@ -461,7 +541,10 @@ impl ObscuraMcpServer {
     }
 
     /// Get the raw HTML of the current page.
-    #[tool(description = "Get the full HTML source of the current page (document.documentElement.outerHTML).")]
+    #[tool(
+        description = "Return the full HTML of the current page as it is now, after scripts have run. Use it when you need exact markup, attributes, or to work out a CSS selector. Output can be very large; prefer browser_get_markdown or browser_get_readable_content for reading. Returns an empty string if no page is loaded.",
+        annotations(title = "Get Page HTML", read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
+    )]
     async fn browser_get_html(&self) -> String {
         let (tx, rx) = oneshot::channel();
         if self.tx.send(BrowserCmd::GetHtml { reply: tx }).await.is_err() {
@@ -471,7 +554,10 @@ impl ObscuraMcpServer {
     }
 
     /// Click an element identified by a CSS selector.
-    #[tool(description = "Click an element on the current page identified by a CSS selector. Returns the tag and id of the clicked element or an error if not found.")]
+    #[tool(
+        description = "Click the first element matching a CSS selector. Runs its addEventListener click handlers, follows links, and submits forms, loading the new page before returning. Inline onclick attributes are not run. Clicking can have lasting effects such as sending a form. To open a known URL, use browser_navigate instead. Returns 'Clicked: ' with the element's tag and id, plus a 'Navigated to' or 'Navigation failed:' line if a page load was triggered, or a message starting with 'Error:' if nothing matches or no page is loaded.",
+        annotations(title = "Click Element", read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = true)
+    )]
     async fn browser_click(
         &self,
         Parameters(ClickParams { selector }): Parameters<ClickParams>,
@@ -484,7 +570,10 @@ impl ObscuraMcpServer {
     }
 
     /// Type text into an input or textarea element.
-    #[tool(description = "Type text into an input or textarea element identified by a CSS selector. Fires input and change events so React/Vue/Angular state updates correctly.")]
+    #[tool(
+        description = "Set the value of the first input or textarea matching a CSS selector, replacing its current text, then fire input and change events so page scripts react. Use browser_get_forms first to find the field. It does not send individual key presses or submit the form; use browser_click on the submit button for that. Returns 'Typed into: ' with the element, or a message starting with 'Error:' if nothing matches or no page is loaded.",
+        annotations(title = "Type Text", read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = true)
+    )]
     async fn browser_type_text(
         &self,
         Parameters(TypeTextParams { selector, text }): Parameters<TypeTextParams>,
@@ -497,7 +586,10 @@ impl ObscuraMcpServer {
     }
 }
 
-#[tool_handler(name = "obscura-browser", version = "0.2.0")]
+#[tool_handler(
+    name = "obscura-browser",
+    instructions = "Headless browser with one current page. Call browser_navigate first, then read the page with the browser_get_* tools or interact with browser_click and browser_type_text."
+)]
 impl ServerHandler for ObscuraMcpServer {}
 
 // ── Public entry point ───────────────────────────────────────────────────────
@@ -509,4 +601,112 @@ pub async fn run_mcp_server() -> anyhow::Result<()> {
     let service = server.serve(rmcp::transport::io::stdio()).await?;
     service.waiting().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAGE: &str = "<!DOCTYPE html><html><head><title>T</title></head><body>\
+        <nav>NAV</nav><main><h1>Head</h1><p>Hello <b>world</b></p>\
+        <div class='ad'>AD</div><textarea id='q'>old</textarea></main></body></html>";
+
+    const FORMS_PAGE: &str = "<!DOCTYPE html><html lang='en'><head><title>F</title></head><body>\
+        <form><input name='a'><select name='s'><option value='1'>One</option></select><button>Go</button></form>\
+        <form><input name='b'></form><button id='outside'>X</button></body></html>";
+
+    fn eval_json(page: &mut Page, js: &str) -> serde_json::Value {
+        serde_json::from_str(page.evaluate(js).as_str().unwrap()).unwrap()
+    }
+
+    /// Loads `html` from a temporary file and runs `check` against it.
+    fn with_html(name: &str, html: &str, check: impl AsyncFnOnce(&mut Page, &str)) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(with_html_async(name, html, check));
+    }
+
+    async fn with_html_async(name: &str, html: &str, check: impl AsyncFnOnce(&mut Page, &str)) {
+        let path = std::env::temp_dir().join(format!("obscura-mcp-{}-{}.html", name, std::process::id()));
+        std::fs::write(&path, html).unwrap();
+        let ctx = Arc::new(BrowserContext::with_options("test".to_string(), None, false));
+        let mut page = Page::new("test-page".to_string(), ctx);
+        let url = format!("file://{}", path.display());
+        page.navigate_with_wait(&url, WaitUntil::Load).await.unwrap();
+        check(&mut page, &url).await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn with_page(name: &str, check: impl FnOnce(&mut Page)) {
+        with_html(name, PAGE, async |page, _| check(page));
+    }
+
+    #[test]
+    fn forms_list_only_their_own_fields() {
+        with_html("forms", FORMS_PAGE, async |page, _| {
+            let forms = eval_json(page, FORMS_JS);
+            assert_eq!(forms.as_array().unwrap().len(), 2);
+            let first = forms[0]["fields"].as_array().unwrap();
+            assert_eq!(first.len(), 3);
+            assert_eq!(first[1]["options"][0]["text"], "One");
+            assert_eq!(first[2]["type"], "submit");
+            assert_eq!(forms[1]["fields"].as_array().unwrap().len(), 1);
+            assert_eq!(eval_json(page, METADATA_JS)["lang"], "en");
+        });
+    }
+
+    #[test]
+    fn click_follows_links_and_leaves_no_pending_navigation() {
+        with_html("target", FORMS_PAGE, async |_, target| {
+            let html = format!("<title>L</title><a id='l' href='{target}'>go</a>");
+            with_html_async("link", &html, async |page, start| {
+                assert_eq!(page.evaluate(&click_js("#l")), "Clicked: a#l");
+                let note = follow_navigation(page).await;
+                assert_eq!(note, format!("\nNavigated to {target}. Title: F"));
+                page.navigate_with_wait(start, WaitUntil::Load).await.unwrap();
+                assert_eq!(page.title, "L");
+                assert_eq!(follow_navigation(page).await, "");
+            }).await;
+        });
+    }
+
+    #[test]
+    fn readable_content_skips_noise_and_leaves_page_unchanged() {
+        with_page("readable", |page| {
+            let before = page.evaluate("document.documentElement.outerHTML");
+            let raw = page.evaluate(READABLE_JS);
+            let got: serde_json::Value = serde_json::from_str(raw.as_str().unwrap()).unwrap();
+            assert_eq!(got["text"], "Head\n\nHello world\nold");
+            assert_eq!(got["wordCount"], 4);
+            assert_eq!(page.evaluate("document.documentElement.outerHTML"), before);
+        });
+    }
+
+    #[test]
+    fn type_text_handles_quotes_and_line_breaks() {
+        with_page("type", |page| {
+            let text = "a'b\"c\\d\ne";
+            let result = action_result(page.evaluate(&type_text_js("#q", text)));
+            assert!(result.starts_with("Typed into: textarea"), "{result}");
+            assert_eq!(page.evaluate("document.querySelector('#q').value"), text);
+        });
+    }
+
+    #[test]
+    fn actions_report_errors() {
+        with_page("errors", |page| {
+            let missing = action_result(page.evaluate(&click_js("#none")));
+            assert_eq!(missing, "Error: element not found for selector: #none");
+        });
+        assert!(action_result(serde_json::Value::Null).starts_with("Error:"));
+    }
+
+    #[test]
+    fn every_tool_has_annotations() {
+        let tools = ObscuraMcpServer::tool_router().list_all();
+        assert_eq!(tools.len(), 10);
+        for tool in tools {
+            let a = tool.annotations.unwrap_or_else(|| panic!("{} has no annotations", tool.name));
+            assert!(a.title.is_some() && a.read_only_hint.is_some());
+        }
+    }
 }

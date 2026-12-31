@@ -307,6 +307,13 @@ class Node {
   cloneNode(deep) {
     const t = this.nodeType;
     if (t === 1) {
+      const tag = this.nodeName.toLowerCase();
+      if (deep && (tag === 'html' || tag === 'body')) {
+        // Fragment parsing drops these tags, so copy the element and its content separately.
+        const copy = this.cloneNode(false);
+        copy.innerHTML = this.innerHTML;
+        return copy;
+      }
       if (deep) {
         const wrapper = document.createElement('div');
         wrapper.innerHTML = _domParse("outer_html", this._nid) || "";
@@ -464,9 +471,9 @@ class Element extends Node {
   hasAttribute(n) { return this.getAttribute(n) !== null; }
   hasAttributes() { return true; } // Simplified
   getAttributeNS(ns, n) { return this.getAttribute(n); }
-  querySelector(s) { return _wrapEl(+_dom("query_selector", s)); }
+  querySelector(s) { return _wrapEl(+_dom("query_selector", s, this._nid)); }
   querySelectorAll(s) {
-    const ids = _domParse("query_selector_all", s) || [];
+    const ids = _domParse("query_selector_all", s, this._nid) || [];
     const list = ids.map(_wrapEl).filter(Boolean);
     list.item = (i) => list[i] || null;
     list.forEach = Array.prototype.forEach.bind(list);
@@ -996,9 +1003,9 @@ class DocumentFragment extends Node {
   get nodeName() { return "#document-fragment"; }
   get innerHTML() { return _domParse("inner_html", this._nid) ?? ""; }
   set innerHTML(v) { _dom("set_inner_html", this._nid, String(v ?? "")); }
-  querySelector(s) { return _wrapEl(+_dom("query_selector", s)); }
+  querySelector(s) { return _wrapEl(+_dom("query_selector", s, this._nid)); }
   querySelectorAll(s) {
-    const ids = _domParse("query_selector_all", s) || [];
+    const ids = _domParse("query_selector_all", s, this._nid) || [];
     const list = ids.map(_wrapEl).filter(Boolean);
     list.item = (i) => list[i] || null;
     return list;

@@ -1102,6 +1102,28 @@ mod tests {
     }
 
     #[test]
+    fn test_element_query_is_scoped_to_descendants() {
+        let mut rt = setup_runtime(r#"<div id="a"><p>1</p></div><div id="b"><p>2</p><p>3</p></div>"#);
+        let count = rt.evaluate("document.getElementById('b').querySelectorAll('p').length").unwrap();
+        assert_eq!(count.as_f64(), Some(2.0));
+        let text = rt.evaluate("document.getElementById('b').querySelector('p').textContent").unwrap();
+        assert_eq!(text, "2");
+        let own = rt.evaluate("document.getElementById('a').querySelector('#a')").unwrap();
+        assert_eq!(own, serde_json::Value::Null);
+    }
+
+    #[test]
+    fn test_clone_body_is_complete_and_isolated() {
+        let mut rt = setup_runtime(r#"<body><nav>N</nav><p>A</p></body>"#);
+        let result = rt.evaluate(
+            "var c = document.body.cloneNode(true); \
+             c.querySelectorAll('nav').forEach(function(e) { e.remove(); }); \
+             return c.textContent.trim() + ' ' + document.querySelectorAll('nav').length;"
+        ).unwrap();
+        assert_eq!(result, "A 1");
+    }
+
+    #[test]
     fn test_clone_node_deep() {
         let mut rt = setup_runtime(r#"<div id="src"><p>A</p><p>B</p></div>"#);
         rt.execute_script("test", r#"

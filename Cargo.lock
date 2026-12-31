@@ -1684,7 +1684,7 @@ dependencies = [
 
 [[package]]
 name = "obscura-browser"
-version = "0.2.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "futures",
@@ -1700,7 +1700,7 @@ dependencies = [
 
 [[package]]
 name = "obscura-cdp"
-version = "0.2.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -1720,7 +1720,7 @@ dependencies = [
 
 [[package]]
 name = "obscura-cli"
-version = "0.2.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1740,7 +1740,7 @@ dependencies = [
 
 [[package]]
 name = "obscura-dom"
-version = "0.2.0"
+version = "0.3.1"
 dependencies = [
  "cssparser",
  "html5ever",
@@ -1754,7 +1754,7 @@ dependencies = [
 
 [[package]]
 name = "obscura-js"
-version = "0.2.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -1774,7 +1774,7 @@ dependencies = [
 
 [[package]]
 name = "obscura-mcp-server"
-version = "0.2.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "obscura-browser",
@@ -1788,7 +1788,7 @@ dependencies = [
 
 [[package]]
 name = "obscura-net"
-version = "0.2.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "reqwest",

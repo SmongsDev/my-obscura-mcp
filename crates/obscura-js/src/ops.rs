@@ -70,6 +70,11 @@ impl ObscuraState {
 
 pub type SharedState = Rc<RefCell<ObscuraState>>;
 
+/// Node to search below: the given node id, or the document when the argument is empty.
+fn query_root(dom: &DomTree, arg: &str) -> NodeId {
+    arg.parse::<u32>().map(NodeId::new).unwrap_or_else(|_| dom.document())
+}
+
 #[op2]
 #[string]
 fn op_dom(state: &OpState, #[string] cmd: String, #[string] arg1: String, #[string] arg2: String) -> String {
@@ -113,10 +118,10 @@ fn op_dom(state: &OpState, #[string] cmd: String, #[string] arg1: String, #[stri
             dom.get_element_by_id(&arg1).map(|id| id.index().to_string()).unwrap_or("-1".into())
         }
         "query_selector" => {
-            dom.query_selector(&arg1).ok().flatten().map(|id| id.index().to_string()).unwrap_or("-1".into())
+            dom.query_selector_from(query_root(dom, &arg2), &arg1).ok().flatten().map(|id| id.index().to_string()).unwrap_or("-1".into())
         }
         "query_selector_all" => {
-            let ids: Vec<i32> = dom.query_selector_all(&arg1).ok()
+            let ids: Vec<i32> = dom.query_selector_all_from(query_root(dom, &arg2), &arg1).ok()
                 .map(|ids| ids.iter().map(|id| id.index() as i32).collect()).unwrap_or_default();
             serde_json::to_string(&ids).unwrap_or("[]".into())
         }
