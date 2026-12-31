@@ -7,7 +7,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/rust-1.75%2B-orange" alt="Rust 1.75+" />
   <img src="https://img.shields.io/badge/MCP-stdio-blue" alt="MCP stdio" />
-  <img src="https://img.shields.io/badge/version-0.3.1-green" alt="v0.3.1" />
+  <img src="https://img.shields.io/badge/version-0.4.0-green" alt="v0.4.0" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-lightgrey" alt="Apache-2.0" />
 </p>
 
@@ -160,11 +160,15 @@ Obscura keeps one current page. Call `browser_navigate` first, then use the othe
 | `browser_get_forms` | Forms and their fields, labels, and select options. |
 | `browser_click` | Click an element by CSS selector. Follows links and submits forms. |
 | `browser_type_text` | Set the value of an input or textarea and fire input/change events. |
+| `browser_select_option` | Choose an option in a select dropdown by value or visible text. |
+| `browser_press_key` | Press a key, e.g. Enter to submit a search box. |
+| `browser_wait_for_selector` | Wait until an element appears, for content that loads late. |
 | `browser_evaluate` | Evaluate a JavaScript expression on the page. |
 
 **Limitations**
 
 - `browser_click` runs handlers added with `addEventListener`, but not inline `onclick` attributes.
+- `browser_press_key` reaches handlers on the element and its ancestors, but not ones on `document` or `window`.
 - `localhost` and private IP addresses are blocked. `file://` URLs are allowed, so the server can read local files its user can read.
 
 ### Docker
@@ -212,11 +216,15 @@ Apache 2.0 — see [LICENSE](LICENSE)
 | `browser_get_forms` | 폼과 필드, 레이블, select 옵션 |
 | `browser_click` | CSS 셀렉터로 요소 클릭. 링크 이동과 폼 제출 포함 |
 | `browser_type_text` | input·textarea 값을 설정하고 input/change 이벤트 발생 |
+| `browser_select_option` | select 드롭다운에서 값 또는 표시 텍스트로 옵션 선택 |
+| `browser_press_key` | 키 입력. 예: Enter로 검색창 제출 |
+| `browser_wait_for_selector` | 늦게 로드되는 요소가 나타날 때까지 대기 |
 | `browser_evaluate` | 현재 페이지에서 JavaScript 표현식 평가 |
 
 **제한 사항**
 
 - `browser_click`은 `addEventListener`로 등록한 핸들러만 실행하며, 인라인 `onclick` 속성은 실행하지 않습니다.
+- `browser_press_key`는 요소와 상위 요소의 핸들러만 실행하며, `document`나 `window`의 핸들러는 실행하지 않습니다.
 - `localhost`와 사설 IP는 차단됩니다. `file://` URL은 허용되므로 실행 사용자가 읽을 수 있는 로컬 파일을 읽을 수 있습니다.
 
 ---

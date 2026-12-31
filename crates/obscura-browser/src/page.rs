@@ -119,11 +119,15 @@ impl Page {
                 js.set_dom(d);
             }
 
+            // Clear the stores in place: bootstrap.js holds direct references to them, and
+            // node ids repeat, so leftovers would show up in the next page's fields.
             let _ = js.execute_script("<reset>",
                 "_cache.clear(); globalThis.__obscura_objects = {}; globalThis.__obscura_oid = 0; \
                  _iframeRegistry.length = 0; globalThis.length = 0; \
-                 globalThis._formValues = {}; globalThis._formChecked = {}; \
-                 globalThis._eventRegistry = {}; \
+                 for (const store of [_formValues, _formChecked, _eventRegistry]) \
+                     for (const key in store) delete store[key]; \
+                 globalThis.__windowListeners = {}; \
+                 globalThis.__obscura_focused = null; globalThis.__obscura_click_target = null; \
                  globalThis.document = new Document(+_dom('document_node_id'));");
 
             return;
@@ -826,6 +830,14 @@ impl Page {
     pub fn release_object_group(&mut self) {
         if let Some(js) = &mut self.js {
             js.release_object_group();
+        }
+    }
+
+    /// Lets pending fetches and promises progress for up to `max`.
+    /// Returns early when the page has no work left.
+    pub async fn pump_event_loop(&mut self, max: tokio::time::Duration) {
+        if let Some(js) = &mut self.js {
+            let _ = tokio::time::timeout(max, js.run_event_loop()).await;
         }
     }
 

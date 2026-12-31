@@ -1113,6 +1113,49 @@ mod tests {
     }
 
     #[test]
+    fn test_select_value_and_submission() {
+        let mut rt = setup_runtime(
+            r#"<form action="/s"><select name="c"><option value="a">A</option><option value="b" selected>B</option><option>C c</option></select></form>"#,
+        );
+        assert_eq!(rt.evaluate("document.querySelector('select').value").unwrap(), "b");
+        rt.evaluate("document.querySelector('select').value = 'C c'").unwrap();
+        assert_eq!(rt.evaluate("document.querySelector('select').selectedIndex").unwrap().as_f64(), Some(2.0));
+        rt.evaluate("document.querySelector('option').selected = true").unwrap();
+        assert_eq!(rt.evaluate("document.querySelector('select').value").unwrap(), "a");
+        rt.evaluate("document.querySelector('form').submit()").unwrap();
+        assert_eq!(rt.take_pending_navigation().unwrap().0, "http://example.com/s?c=a");
+    }
+
+    #[test]
+    fn test_select_defaults_to_first_enabled_option() {
+        let mut rt = setup_runtime(
+            r#"<select><option disabled>Pick</option><option value="x">X</option></select>"#,
+        );
+        assert_eq!(rt.evaluate("document.querySelector('select').value").unwrap(), "x");
+    }
+
+    #[test]
+    fn test_element_text_is_writable() {
+        let mut rt = setup_runtime("<body></body>");
+        let text = rt.evaluate(
+            "(function() { 'use strict'; var s = document.createElement('script'); s.text = ' a  b '; return s.text; })()"
+        ).unwrap();
+        assert_eq!(text, " a  b ");
+    }
+
+    #[test]
+    fn test_bubbling_keeps_event_target() {
+        let mut rt = setup_runtime(r#"<div id="outer"><p id="inner">x</p></div>"#);
+        let seen = rt.evaluate(
+            "var seen = ''; \
+             document.getElementById('outer').addEventListener('x', function(e) { seen = e.target.id + ' ' + e.currentTarget.id; }); \
+             document.getElementById('inner').dispatchEvent(new Event('x', {bubbles: true})); \
+             return seen;"
+        ).unwrap();
+        assert_eq!(seen, "inner outer");
+    }
+
+    #[test]
     fn test_clone_body_is_complete_and_isolated() {
         let mut rt = setup_runtime(r#"<body><nav>N</nav><p>A</p></body>"#);
         let result = rt.evaluate(

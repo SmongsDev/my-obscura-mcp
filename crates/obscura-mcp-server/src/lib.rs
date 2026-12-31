@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use obscura_browser::{BrowserContext, Page};
 use obscura_browser::lifecycle::WaitUntil;
@@ -200,8 +201,9 @@ const FORMS_JS: &str = r#"
                 if (lbl) field.label = lbl.textContent.trim();
             }
             if (tag === 'select') {
-                field.options = Array.from(el.options || []).map(function(o) {
-                    return { value: o.value, text: (o.textContent || '').trim(), selected: o.selected };
+                var multiple = el.hasAttribute('multiple');
+                field.options = Array.from(el.options || []).map(function(o, oi) {
+                    return { value: o.value, text: o.text, selected: multiple ? o.selected : oi === el.selectedIndex };
                 });
             }
             fields.push(field);
@@ -255,6 +257,21 @@ pub enum BrowserCmd {
     TypeText {
         selector: String,
         text: String,
+        reply: oneshot::Sender<String>,
+    },
+    SelectOption {
+        selector: String,
+        option: String,
+        reply: oneshot::Sender<String>,
+    },
+    PressKey {
+        key: String,
+        selector: Option<String>,
+        reply: oneshot::Sender<String>,
+    },
+    WaitForSelector {
+        selector: String,
+        timeout_ms: u64,
         reply: oneshot::Sender<String>,
     },
 }
@@ -318,6 +335,18 @@ async fn browser_loop(mut rx: mpsc::Receiver<BrowserCmd>) {
                 let val = page.evaluate(&type_text_js(&selector, &text));
                 let _ = reply.send(action_result(val) + &follow_navigation(&mut page).await);
             }
+            BrowserCmd::SelectOption { selector, option, reply } => {
+                let val = page.evaluate(&select_option_js(&selector, &option));
+                let _ = reply.send(action_result(val) + &follow_navigation(&mut page).await);
+            }
+            BrowserCmd::PressKey { key, selector, reply } => {
+                let val = page.evaluate(&press_key_js(&key, selector.as_deref()));
+                let _ = reply.send(action_result(val) + &follow_navigation(&mut page).await);
+            }
+            BrowserCmd::WaitForSelector { selector, timeout_ms, reply } => {
+                let timeout = Duration::from_millis(timeout_ms.min(MAX_WAIT_MS));
+                let _ = reply.send(wait_for_selector(&mut page, &selector, timeout).await);
+            }
         }
     }
 }
@@ -375,11 +404,119 @@ fn type_text_js(selector: &str, text: &str) -> String {
     )
 }
 
+fn select_option_js(selector: &str, option: &str) -> String {
+    format!(
+        r#"(function() {{
+            var sel = {sel}, wanted = {option};
+            var el = document.querySelector(sel);
+            if (!el) return 'Error: element not found for selector: ' + sel;
+            if (el.localName !== 'select') return 'Error: element is not a select: ' + el.localName;
+            if (el.disabled) return 'Error: the select is disabled';
+            var opts = Array.from(el.options);
+            var opt = opts.find(function(o) {{ return o.value === wanted; }}) ||
+                      opts.find(function(o) {{ return o.text === wanted.trim(); }});
+            if (!opt) return 'Error: no option matches ' + JSON.stringify(wanted) + '. Available: ' +
+                opts.slice(0, 20).map(function(o) {{ return JSON.stringify(o.text); }}).join(', ') +
+                (opts.length > 20 ? ', and ' + (opts.length - 20) + ' more' : '');
+            if (opt.disabled) return 'Error: option is disabled: ' + opt.text;
+            el.focus();
+            opts.forEach(function(o) {{ o.selected = false; }});
+            opt.selected = true;
+            el.dispatchEvent(new Event('input', {{bubbles: true}}));
+            el.dispatchEvent(new Event('change', {{bubbles: true}}));
+            return 'Selected: ' + opt.text + ' (value=' + opt.value + ')';
+        }})()"#,
+        sel = js_string(selector),
+        option = js_string(option)
+    )
+}
+
+fn press_key_js(key: &str, selector: Option<&str>) -> String {
+    format!(
+        r#"(function() {{
+            var key = {key}, sel = {sel};
+            var codes = {{Enter: 13, Backspace: 8, Tab: 9, Escape: 27, Space: 32, PageUp: 33, PageDown: 34, End: 35,
+                Home: 36, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Delete: 46}};
+            if (key === 'Space') key = ' ';
+            var printable = Array.from(key).length === 1;
+            if (!printable && !codes[key]) return 'Error: unsupported key: ' + key;
+            var el = sel === null ? document.activeElement : document.querySelector(sel);
+            if (!el) return sel === null ? null : 'Error: element not found for selector: ' + sel;
+            if (sel !== null) el.focus();
+            var upper = key.toUpperCase();
+            var code = key === ' ' ? 'Space' : /^[A-Z]$/.test(upper) ? 'Key' + upper : /^[0-9]$/.test(key) ? 'Digit' + key : printable ? '' : key;
+            var keyCode = codes[key] || (/^[A-Z0-9 ]$/.test(upper) ? upper.charCodeAt(0) : 0);
+            function fire(type) {{
+                return el.dispatchEvent(new KeyboardEvent(type,
+                    {{bubbles: true, cancelable: true, key: key, code: code, keyCode: keyCode}}));
+            }}
+            var tag = el.localName, type = (el.getAttribute('type') || 'text').toLowerCase();
+            var editable = !el.disabled && !el.hasAttribute('readonly') && (tag === 'textarea' || (tag === 'input' &&
+                ['text','search','email','url','tel','password','number'].indexOf(type) !== -1));
+            function edit(value) {{
+                el.value = value;
+                el.dispatchEvent(new Event('input', {{bubbles: true}}));
+            }}
+            var proceed = fire('keydown');
+            if (proceed && (printable || key === 'Enter')) proceed = fire('keypress');
+            if (proceed && key === 'Enter') {{
+                if (tag === 'textarea') {{
+                    if (editable) edit(el.value + '\n');
+                }} else if (tag === 'button' || tag === 'a') {{
+                    if (!el.disabled) el.click();
+                }} else if (tag === 'input' && el.form) {{
+                    el.dispatchEvent(new Event('change', {{bubbles: true}}));
+                    var submit = Array.from(el.form.querySelectorAll('button, input')).find(function(b) {{
+                        var t = (b.getAttribute('type') || (b.localName === 'button' ? 'submit' : 'text')).toLowerCase();
+                        return t === 'submit';
+                    }});
+                    if (!submit) el.form.submit();
+                    else if (!submit.disabled) submit.click();
+                }}
+            }} else if (proceed && editable && printable) {{
+                edit(el.value + key);
+            }} else if (proceed && editable && key === 'Backspace') {{
+                edit(Array.from(el.value).slice(0, -1).join(''));
+            }}
+            fire('keyup');
+            return 'Pressed: ' + (key === ' ' ? 'Space' : key) + ' on ' + tag + (el.id ? '#' + el.id : '');
+        }})()"#,
+        key = js_string(key),
+        sel = selector.map_or("null".to_string(), js_string)
+    )
+}
+
+const MAX_WAIT_MS: u64 = 30_000;
+
+/// Polls the DOM while letting the page's own requests finish.
+async fn wait_for_selector(page: &mut Page, selector: &str, timeout: Duration) -> String {
+    let start = Instant::now();
+    let mut notes = String::new();
+    loop {
+        notes += &follow_navigation(page).await;
+        match page.with_dom(|dom| dom.query_selector(selector)) {
+            None => return "Error: no page is loaded. Call browser_navigate first.".to_string(),
+            Some(Err(_)) => return format!("Error: invalid CSS selector: {selector}"),
+            Some(Ok(Some(_))) => {
+                return format!("Found: {selector} after {} ms{notes}", start.elapsed().as_millis());
+            }
+            Some(Ok(None)) => {}
+        }
+        let left = timeout.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return format!("Error: timed out after {} ms waiting for selector: {selector}{notes}", timeout.as_millis());
+        }
+        // An idle page returns from the pump at once, so always sleep a little as well.
+        page.pump_event_loop(left.min(Duration::from_millis(50))).await;
+        tokio::time::sleep(left.min(Duration::from_millis(20))).await;
+    }
+}
+
 /// The action scripts always return a string, so anything else means the script did not run.
 fn action_result(val: serde_json::Value) -> String {
     match val {
         serde_json::Value::String(s) => s,
-        _ => "Error: action failed. Call browser_navigate to load a page first.".to_string(),
+        _ => "Error: action failed. If no page is loaded, call browser_navigate first.".to_string(),
     }
 }
 
@@ -407,7 +544,7 @@ struct NavigateParams {
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct EvaluateParams {
-    #[schemars(description = "JavaScript expression, e.g. document.title. For several statements, use an explicit return: var x = 1; return x + 1;")]
+    #[schemars(description = "JavaScript expression, e.g. document.title. Code with several statements must start with var, let, const, if, for, while, or return, and needs an explicit return: var x = 1; return x + 1;")]
     expression: String,
 }
 
@@ -423,6 +560,35 @@ struct TypeTextParams {
     selector: String,
     #[schemars(description = "Text that replaces the current value of the field. Pass an empty string to clear it.")]
     text: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct SelectOptionParams {
+    #[schemars(description = "CSS selector of the select element, e.g. select[name=country]. If several elements match, the first one is used.")]
+    selector: String,
+    #[schemars(description = "Option to choose: its value attribute or its exact visible text. The value is tried first.")]
+    option: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct PressKeyParams {
+    #[schemars(description = "Key to press: a single character such as a, or one of Enter, Backspace, Tab, Escape, Space, Delete, Home, End, PageUp, PageDown, ArrowUp, ArrowDown, ArrowLeft, ArrowRight. Key combinations are not supported.")]
+    key: String,
+    #[schemars(description = "CSS selector of the element to focus first, e.g. input[name=q]. Omit it to use the element that already has focus, such as the field last typed into.")]
+    selector: Option<String>,
+}
+
+fn default_wait_ms() -> u64 {
+    5_000
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+struct WaitForSelectorParams {
+    #[schemars(description = "CSS selector to wait for, e.g. .results li")]
+    selector: String,
+    #[serde(default = "default_wait_ms")]
+    #[schemars(description = "Longest time to wait in milliseconds. Values above 30000 are treated as 30000.")]
+    timeout_ms: u64,
 }
 
 // ── MCP server ───────────────────────────────────────────────────────────────
@@ -529,7 +695,7 @@ impl ObscuraMcpServer {
 
     /// Extract all forms and their fields from the page.
     #[tool(
-        description = "Return the forms on the current page as a JSON array with each form's action, method, and fields (type, name, id, label, current value, required, disabled, select options). Call it before browser_type_text to find field names and ids for selectors. Password values are returned as null. Inputs outside a form element are not listed. Returns '[]' if there are no forms or no page is loaded.",
+        description = "Return the forms on the current page as a JSON array with each form's action, method, and fields (type, name, id, label, current value, required, disabled, select options). Call it before browser_type_text or browser_select_option to find field names, ids, and options. Password values are returned as null. Inputs outside a form element are not listed. Returns '[]' if there are no forms or no page is loaded.",
         annotations(title = "Get Page Forms", read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
     )]
     async fn browser_get_forms(&self) -> String {
@@ -571,7 +737,7 @@ impl ObscuraMcpServer {
 
     /// Type text into an input or textarea element.
     #[tool(
-        description = "Set the value of the first input or textarea matching a CSS selector, replacing its current text, then fire input and change events so page scripts react. Use browser_get_forms first to find the field. It does not send individual key presses or submit the form; use browser_click on the submit button for that. Returns 'Typed into: ' with the element, or a message starting with 'Error:' if nothing matches or no page is loaded.",
+        description = "Set the value of the first input or textarea matching a CSS selector, replacing its current text, then fire input and change events so page scripts react. Use browser_get_forms first to find the field. It does not send individual key presses or submit the form; use browser_press_key with Enter or browser_click on the submit button for that. For dropdowns use browser_select_option. Returns 'Typed into: ' with the element, or a message starting with 'Error:' if nothing matches or no page is loaded.",
         annotations(title = "Type Text", read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = true)
     )]
     async fn browser_type_text(
@@ -584,11 +750,59 @@ impl ObscuraMcpServer {
         }
         rx.await.unwrap_or_default()
     }
+
+    /// Choose an option in a dropdown.
+    #[tool(
+        description = "Choose an option in a select dropdown, then fire input and change events so page scripts react. Use browser_get_forms first to see the options. In a multiple select it replaces the current selection. Custom dropdowns not built on a select element need browser_click instead. It does not submit the form. Returns 'Selected: ' with the option's text and value, or a message starting with 'Error:', which lists available options when none matches.",
+        annotations(title = "Select Option", read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = true)
+    )]
+    async fn browser_select_option(
+        &self,
+        Parameters(SelectOptionParams { selector, option }): Parameters<SelectOptionParams>,
+    ) -> String {
+        let (tx, rx) = oneshot::channel();
+        if self.tx.send(BrowserCmd::SelectOption { selector, option, reply: tx }).await.is_err() {
+            return "Error: browser thread unavailable".to_string();
+        }
+        rx.await.unwrap_or_default()
+    }
+
+    /// Press one key.
+    #[tool(
+        description = "Press one key on an element, firing keydown, keypress, and keyup. Use it to submit a search box with Enter or to trigger key handlers on an element; use browser_type_text to fill in text. Enter submits the form of an input, activates a button or link, and adds a line break in a textarea. Characters are appended to a text field and Backspace removes the last one. Other keys only fire events: Tab does not move focus and arrows do not scroll. Only addEventListener handlers on the element or its ancestors run, not ones on document or window. Returns 'Pressed: ' with the key and element, plus a 'Navigated to' or 'Navigation failed:' line if a page load was triggered, or a message starting with 'Error:'.",
+        annotations(title = "Press Key", read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = true)
+    )]
+    async fn browser_press_key(
+        &self,
+        Parameters(PressKeyParams { key, selector }): Parameters<PressKeyParams>,
+    ) -> String {
+        let (tx, rx) = oneshot::channel();
+        if self.tx.send(BrowserCmd::PressKey { key, selector, reply: tx }).await.is_err() {
+            return "Error: browser thread unavailable".to_string();
+        }
+        rx.await.unwrap_or_default()
+    }
+
+    /// Wait for an element to appear.
+    #[tool(
+        description = "Wait until an element matching a CSS selector exists in the current page, letting the page's network requests and scripts continue meanwhile. Use it after browser_navigate, browser_click, or browser_press_key when content loads late and the other tools do not show it yet. It checks presence in the DOM, not visibility. Returns 'Found: ' with the elapsed time as soon as it appears, or a message starting with 'Error:' on timeout, an invalid selector, or no loaded page. Other tool calls wait until it finishes.",
+        annotations(title = "Wait for Selector", read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = true)
+    )]
+    async fn browser_wait_for_selector(
+        &self,
+        Parameters(WaitForSelectorParams { selector, timeout_ms }): Parameters<WaitForSelectorParams>,
+    ) -> String {
+        let (tx, rx) = oneshot::channel();
+        if self.tx.send(BrowserCmd::WaitForSelector { selector, timeout_ms, reply: tx }).await.is_err() {
+            return "Error: browser thread unavailable".to_string();
+        }
+        rx.await.unwrap_or_default()
+    }
 }
 
 #[tool_handler(
     name = "obscura-browser",
-    instructions = "Headless browser with one current page. Call browser_navigate first, then read the page with the browser_get_* tools or interact with browser_click and browser_type_text."
+    instructions = "Headless browser with one current page. Call browser_navigate first, then read the page with the browser_get_* tools or interact with browser_click, browser_type_text, browser_select_option, and browser_press_key. If content loads late, call browser_wait_for_selector."
 )]
 impl ServerHandler for ObscuraMcpServer {}
 
@@ -655,6 +869,105 @@ mod tests {
     }
 
     #[test]
+    fn select_option_matches_value_or_text() {
+        let html = "<select id='s'><option value='1'>One</option><option value='2'>Two</option>\
+            <option value='3' disabled>Three</option></select><p id='p'></p><script>\
+            document.getElementById('s').addEventListener('change', function() { window.changed = this.value; });</script>";
+        with_html("select", html, async |page, _| {
+            let mut select = |sel: &str, opt: &str| action_result(page.evaluate(&select_option_js(sel, opt)));
+            assert_eq!(select("#s", "2"), "Selected: Two (value=2)");
+            assert_eq!(select("#s", "One"), "Selected: One (value=1)");
+            assert_eq!(select("#s", "Three"), "Error: option is disabled: Three");
+            assert_eq!(select("#s", "x"), "Error: no option matches \"x\". Available: \"One\", \"Two\", \"Three\"");
+            assert_eq!(select("#p", "x"), "Error: element is not a select: p");
+            assert_eq!(page.evaluate("window.changed"), "1");
+        });
+    }
+
+    #[test]
+    fn enter_submits_form_with_typed_and_selected_values() {
+        with_html("results", FORMS_PAGE, async |_, target| {
+            let html = format!(
+                "<form action='{target}'><input name='q'><select name='s'><option value='1'>One</option>\
+                 <option value='2'>Two</option></select><button name='go' value='y'>Go</button></form>"
+            );
+            with_html_async("search", &html, async |page, _| {
+                page.evaluate(&type_text_js("input[name=q]", "a b"));
+                page.evaluate(&select_option_js("select", "Two"));
+                let result = action_result(page.evaluate(&press_key_js("Enter", Some("input[name=q]"))));
+                assert_eq!(result, "Pressed: Enter on input");
+                assert_eq!(
+                    follow_navigation(page).await,
+                    format!("\nNavigated to {target}?q=a+b&s=2&go=y. Title: F")
+                );
+            }).await;
+        });
+    }
+
+    #[test]
+    fn press_key_edits_text_and_respects_prevent_default() {
+        let html = "<form action='/x'><input id='q' value='ab'></form><script>\
+            document.getElementById('q').addEventListener('keydown', function(e) {\
+                window.code = e.keyCode; if (e.key === 'Enter') e.preventDefault(); });</script>";
+        with_html("keys", html, async |page, _| {
+            assert_eq!(action_result(page.evaluate(&press_key_js("c", Some("#q")))), "Pressed: c on input#q");
+            page.evaluate(&press_key_js("Space", None));
+            assert_eq!(page.evaluate("document.querySelector('#q').value"), "abc ");
+            page.evaluate(&press_key_js("Backspace", None));
+            assert_eq!(page.evaluate("document.querySelector('#q').value"), "abc");
+            page.evaluate(&press_key_js("Enter", None));
+            assert_eq!(page.evaluate("window.code").as_f64(), Some(13.0));
+            assert!(page.take_pending_navigation().is_none());
+            assert_eq!(action_result(page.evaluate(&press_key_js("Ctrl+A", None))), "Error: unsupported key: Ctrl+A");
+        });
+    }
+
+    #[test]
+    fn navigation_discards_form_state_listeners_and_focus() {
+        let html = "<form><input id='q' value='old'><select id='s'><option>A</option><option>B</option></select>\
+            <input type='checkbox' id='k'></form>";
+        with_html("state", html, async |page, url| {
+            page.evaluate(&type_text_js("#q", "secret"));
+            page.evaluate(&select_option_js("#s", "B"));
+            page.evaluate("var k = document.getElementById('k'); k.checked = true; window.hits = 0; \
+                k.addEventListener('ping', function() { window.hits++; }); return 1;");
+            page.navigate_with_wait(url, WaitUntil::Load).await.unwrap();
+            page.evaluate("document.getElementById('k').dispatchEvent(new Event('ping'))");
+            let state = page.evaluate(
+                "[document.querySelector('#q').value, document.querySelector('#s').value, \
+                 document.querySelector('#k').checked, document.activeElement.localName, window.hits || 0].join()"
+            );
+            assert_eq!(state, "old,A,false,body,0");
+        });
+    }
+
+    #[test]
+    fn enter_adds_a_line_break_in_a_textarea() {
+        with_page("textarea", |page| {
+            page.evaluate(&press_key_js("Enter", Some("#q")));
+            assert_eq!(page.evaluate("document.querySelector('#q').value"), "old\n");
+        });
+    }
+
+    #[test]
+    fn wait_for_selector_sees_late_content_and_reports_failures() {
+        with_html("wait", "<title>W</title><p>x</p>", async |page, _| {
+            let ms = Duration::from_millis;
+            // The lookup fails, but only once the event loop is pumped.
+            page.evaluate("fetch('http://obscura-test.invalid/').finally(function() { \
+                var d = document.createElement('div'); d.id = 'late'; document.body.appendChild(d); })");
+            assert_eq!(page.evaluate("document.querySelector('#late') === null"), true);
+            let found = wait_for_selector(page, "#late", ms(3000)).await;
+            assert!(found.starts_with("Found: #late after "), "{found}");
+            assert_eq!(
+                wait_for_selector(page, "#never", ms(100)).await,
+                "Error: timed out after 100 ms waiting for selector: #never"
+            );
+            assert_eq!(wait_for_selector(page, "[[", ms(100)).await, "Error: invalid CSS selector: [[");
+        });
+    }
+
+    #[test]
     fn click_follows_links_and_leaves_no_pending_navigation() {
         with_html("target", FORMS_PAGE, async |_, target| {
             let html = format!("<title>L</title><a id='l' href='{target}'>go</a>");
@@ -703,7 +1016,7 @@ mod tests {
     #[test]
     fn every_tool_has_annotations() {
         let tools = ObscuraMcpServer::tool_router().list_all();
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 13);
         for tool in tools {
             let a = tool.annotations.unwrap_or_else(|| panic!("{} has no annotations", tool.name));
             assert!(a.title.is_some() && a.read_only_hint.is_some());

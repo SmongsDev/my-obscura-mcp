@@ -527,15 +527,15 @@ class Element extends Node {
       _eventRegistry[key][type] = _eventRegistry[key][type].filter(h => h !== handler);
     }
   }
-  dispatchEvent(event) {
+  dispatchEvent(event, _bubbling) {
     if (!event) return true;
-    event.target = this;
+    if (_bubbling !== true) event.target = this;
     event.currentTarget = this;
     const handlers = (_eventRegistry[this._nid] || {})[event.type] || [];
     for (const h of handlers) { try { h.call(this, event); } catch(e) { console.error(e); } }
     if (event.bubbles && !event.defaultPrevented && this.parentNode) {
       event.currentTarget = this.parentNode;
-      this.parentNode.dispatchEvent(event);
+      this.parentNode.dispatchEvent(event, true);
     }
     return !event.defaultPrevented;
   }
@@ -562,14 +562,27 @@ class Element extends Node {
   focus() { globalThis.__obscura_focused = this; globalThis.__obscura_click_target = this; }
   blur() { if (globalThis.__obscura_focused === this) globalThis.__obscura_focused = null; }
   get value() {
-    if (_formValues[this._nid] !== undefined) return _formValues[this._nid];
     const tag = this.localName;
+    if (tag === 'select') {
+      const opt = this.options[this.selectedIndex];
+      return opt ? opt.value : "";
+    }
+    if (tag === 'option') {
+      const attr = this.getAttribute("value");
+      return attr !== null ? attr : this.text;
+    }
+    if (_formValues[this._nid] !== undefined) return _formValues[this._nid];
     if (tag === 'textarea') return this.textContent;
     return this.getAttribute("value") || "";
   }
   set value(v) {
-    _formValues[this._nid] = String(v);
     const tag = this.localName;
+    if (tag === 'select') {
+      this.selectedIndex = Array.from(this.options).findIndex(o => o.value === String(v));
+      return;
+    }
+    if (tag === 'option') { this.setAttribute("value", v); return; }
+    _formValues[this._nid] = String(v);
     if (tag === 'textarea') {
       this.textContent = String(v);
     }
@@ -583,7 +596,18 @@ class Element extends Node {
     if (this._selected !== undefined) return this._selected;
     return this.hasAttribute("selected");
   }
-  set selected(v) { this._selected = !!v; }
+  set selected(v) {
+    const select = v && this.closest ? this.closest('select') : null;
+    if (select && !select.hasAttribute('multiple')) {
+      for (const o of Array.from(select.options)) o._selected = false;
+    }
+    this._selected = !!v;
+  }
+  get text() {
+    const text = this.textContent || "";
+    return this.localName === 'option' ? text.trim().replace(/\s+/g, " ") : text;
+  }
+  set text(v) { this.textContent = String(v); }
   get disabled() { return this.hasAttribute("disabled"); }
   set disabled(v) { if (v) this.setAttribute("disabled", ""); else this.removeAttribute("disabled"); }
   get type() { return this.getAttribute("type") || (this.localName === "input" ? "text" : ""); }
@@ -669,9 +693,11 @@ class Element extends Node {
   get selectedIndex() {
     const opts = this.options;
     for (let i = 0; i < opts.length; i++) {
-      if (opts[i].selected || opts[i].hasAttribute('selected')) return i;
+      if (opts[i].selected) return i;
     }
-    return -1;
+    // A dropdown with nothing chosen shows its first enabled option.
+    if (this.hasAttribute('multiple')) return -1;
+    return Array.from(opts).findIndex(o => !o.disabled);
   }
   set selectedIndex(v) {
     const opts = this.options;
@@ -684,7 +710,7 @@ class Element extends Node {
     if (cancelled) return;
 
     const pairs = [];
-    const fields = this.querySelectorAll('input, select, textarea');
+    const fields = this.querySelectorAll('input, select, textarea, button');
     for (let i = 0; i < fields.length; i++) {
       const f = fields[i];
       const name = f.getAttribute('name');
@@ -700,16 +726,19 @@ class Element extends Node {
         if (!submitter) continue; // default submit: don't include submit button value
       }
 
+      const enc = (s) => encodeURIComponent(s).replace(/%20/g, '+').replace(/!/g, '%21');
       let val;
       if (tag === 'select') {
-        const opt = f.querySelector('option[selected]') || f.querySelector('option');
-        val = opt ? (opt.getAttribute('value') !== null ? opt.getAttribute('value') : opt.textContent) : '';
+        const chosen = f.hasAttribute('multiple')
+          ? Array.from(f.options).filter(o => o.selected)
+          : [f.options[f.selectedIndex]].filter(Boolean);
+        for (const o of chosen) pairs.push(enc(name) + '=' + enc(o.value));
+        continue;
       } else if (tag === 'textarea') {
         val = f.value || f.textContent || '';
       } else {
         val = f.value !== undefined ? f.value : (f.getAttribute('value') || '');
       }
-      const enc = (s) => encodeURIComponent(s).replace(/%20/g, '+').replace(/!/g, '%21');
       pairs.push(enc(name) + '=' + enc(val));
     }
 
@@ -1931,7 +1960,7 @@ globalThis.CustomEvent = class extends Event {
   }
 };
 globalThis.MouseEvent = class extends Event { constructor(t,o={}) { super(t,o);this.clientX=o.clientX||0;this.clientY=o.clientY||0; } };
-globalThis.KeyboardEvent = class extends Event { constructor(t,o={}) { super(t,o);this.key=o.key||"";this.code=o.code||""; } };
+globalThis.KeyboardEvent = class extends Event { constructor(t,o={}) { super(t,o);this.key=o.key||"";this.code=o.code||"";this.keyCode=o.keyCode||0;this.which=this.keyCode; } };
 globalThis.FocusEvent = class extends Event {};
 globalThis.InputEvent = class extends Event { constructor(t,o={}) { super(t,o);this.data=o.data||null;this.inputType=o.inputType||""; } };
 globalThis.ErrorEvent = class extends Event { constructor(t,o={}) { super(t,o);this.message=o.message||"";this.error=o.error||null; } };
