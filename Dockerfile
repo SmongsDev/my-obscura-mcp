@@ -3,8 +3,8 @@
 FROM debian:bookworm-slim
 
 # Update both values together for each release.
-ARG OBSCURA_VERSION=0.3.0
-ARG OBSCURA_SHA256=21570002e33d391631225bb9dada42b30b616871aff8c2d1297a61172c7adc61
+ARG OBSCURA_VERSION=0.3.1
+ARG OBSCURA_SHA256=cb0b83675c55526e9e560416c52727e2c5d42bb3056bebd60bc3a49d1dea483a
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
